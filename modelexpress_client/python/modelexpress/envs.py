@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     # NIXL / transport
     MX_NIXL_BACKEND: str
     MX_NIXL_METADATA_TIMEOUT: float
+    MX_NIXL_NUM_AGENTS: int
     MX_POOL_REG: bool
     NIXL_UCX_TLS: Optional[str]
     UCX_TLS: Optional[str]
@@ -324,6 +325,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MX_NIXL_METADATA_TIMEOUT": lambda: _env_positive_float(
         "MX_NIXL_METADATA_TIMEOUT", 120.0
     ),
+    # Extra receive-side NIXL agents for parallel READ. Each agent drives its
+    # own UCX worker, so sharding a receive across agents parallelizes paths
+    # that serialize inside one worker (e.g. intra-node cuda_ipc). 1 = off.
+    "MX_NIXL_NUM_AGENTS": lambda: _env_int("MX_NIXL_NUM_AGENTS", 1),
     # Pool registration registers the CUDA allocation containing each tensor.
     # A tensor spanning several mappings (PyTorch expandable segments, a VA
     # reservation) is rejected at registration; that case needs its own
