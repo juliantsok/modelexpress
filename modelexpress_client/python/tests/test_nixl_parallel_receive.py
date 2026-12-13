@@ -31,6 +31,7 @@ class FakeAgent:
         self.handles = []
         self.transferred = []
         self.released = []
+        self.fetched = set()
 
     def register_memory(self, payload, mem_type=None, backends=None):
         self.registered.append((payload, mem_type))
@@ -44,6 +45,12 @@ class FakeAgent:
 
     def add_remote_agent(self, metadata):
         return "src"
+
+    def fetch_remote_metadata(self, name, ip, port):
+        self.fetched.add(name)
+
+    def check_remote_metadata(self, name):
+        return name in self.fetched
 
     def remove_remote_agent(self, name):
         self.removed.append(name)
@@ -68,13 +75,13 @@ class FakeAgent:
         self.released.append(handle)
 
 
-def _make_manager(monkeypatch, backend, num_agents=None):
+def _make_manager(monkeypatch, backend, num_agents=None, agent_cls=FakeAgent):
     if num_agents is None:
         monkeypatch.delenv("MX_NIXL_NUM_AGENTS", raising=False)
     else:
         monkeypatch.setenv("MX_NIXL_NUM_AGENTS", str(num_agents))
     monkeypatch.setattr(nixl_transfer, "NIXL_AVAILABLE", True)
-    monkeypatch.setattr(nixl_transfer, "NixlAgent", FakeAgent)
+    monkeypatch.setattr(nixl_transfer, "NixlAgent", agent_cls)
     monkeypatch.setattr(nixl_transfer, "nixl_agent_config", lambda **kw: None)
     mgr = NixlTransferManager(
         agent_name="tgt", device_id=0, accelerator_backend=backend
@@ -114,7 +121,7 @@ class TestParallelReceive:
         assert len(mgr._agent.prepped) == 2
         assert len(_remote_addrs(mgr._agent)) == 8
 
-    def test_helpers_mirror_registration_and_shard_receive(
+    def test_helpers_shard_registration_and_per_tensor_receive(
         self, monkeypatch, mock_accelerator_backend_cls
     ):
         mgr = _make_manager(monkeypatch, mock_accelerator_backend_cls(), num_agents=4)
@@ -122,18 +129,39 @@ class TestParallelReceive:
         assert len(agents) == 4
         tensors, source = _catalog()
         mgr.register_tensors(tensors)
-        for agent in agents:
-            assert len(agent.registered) == 1
+        local_addrs = {t.data_ptr() for t in tensors.values()}
+        helper_addrs = [
+            d[0]
+            for helper in mgr._recv_agents
+            for payload, _ in helper.registered
+            for d in payload
+        ]
+        assert len(helper_addrs) == len(local_addrs)
+        assert set(helper_addrs) == local_addrs
 
         total, count, _ = mgr.receive_from_source(b"src-md", source)
         assert (total, count) == (8 * 2048, 8)
-        sharded = [_remote_addrs(a) for a in agents]
-        assert all(len(s) == 2 for s in sharded)
-        flat = [addr for s in sharded for addr in s]
+        flat = [addr for a in agents for addr in _remote_addrs(a)]
         assert sorted(flat) == sorted(d.addr for d in source)
+        assert sum(len(a.handles) for a in agents) == 8
+        assert all(len(a.handles) >= 1 for a in mgr._recv_agents)
         for agent in agents:
-            assert len(agent.transferred) == 1
+            assert agent.transferred == agent.handles
             assert agent.released == agent.handles
+
+    def test_p2p_endpoint_lets_helpers_fetch_metadata(
+        self, monkeypatch, mock_accelerator_backend_cls
+    ):
+        mgr = _make_manager(monkeypatch, mock_accelerator_backend_cls(), num_agents=4)
+        tensors, source = _catalog()
+        mgr.register_tensors(tensors)
+        mgr._remote_agents["src"] = ("127.0.0.1", 5555)
+        total, count, _ = mgr.receive_from_source(
+            b"", source, remote_agent_name="src"
+        )
+        assert (total, count) == (8 * 2048, 8)
+        assert all(a.fetched == {"src"} for a in mgr._recv_agents)
+        assert sum(len(a.handles) for a in mgr._recv_agents) == 8
 
     def test_empty_metadata_falls_back_to_primary(
         self, monkeypatch, mock_accelerator_backend_cls
@@ -166,6 +194,67 @@ class TestParallelReceive:
         )
         mgr.receive_from_source(b"src-md", source)
         assert all(a.prepped == [] for a in mgr._recv_agents)
+
+    def test_contiguous_tensors_coalesce_into_one_read(
+        self, monkeypatch, mock_accelerator_backend_cls
+    ):
+        mgr = _make_manager(monkeypatch, mock_accelerator_backend_cls(), num_agents=4)
+        buf = torch.zeros(4096, dtype=torch.float16)
+        mgr.register_tensors({"whole": buf})
+        views = {f"t{i}": buf[i * 1024 : (i + 1) * 1024] for i in range(4)}
+        source = [
+            TensorDescriptor(
+                name=f"t{i}",
+                addr=0x10000 + i * 2048,
+                size=2048,
+                device_id=0,
+                dtype="torch.float16",
+                mem_type=p2p_pb2.TENSOR_MEMORY_TYPE_DRAM,
+            )
+            for i in range(4)
+        ]
+        total, count, _ = mgr.receive_from_source(
+            b"src-md", source, destination_tensors=views
+        )
+        assert (total, count) == (4 * 2048, 4)
+        agents = [mgr._agent] + mgr._recv_agents
+        assert sum(len(a.handles) for a in agents) == 1
+
+    def test_prep_failure_retries_per_tensor(
+        self, monkeypatch, mock_accelerator_backend_cls
+    ):
+        class PickyAgent(FakeAgent):
+            def prep_xfer_dlist(self, agent_name, xfer_list, mem_type, backends=None):
+                if any(d[1] > 2048 for d in xfer_list):
+                    raise RuntimeError("NIXL_ERR_NOT_FOUND")
+                return super().prep_xfer_dlist(
+                    agent_name, xfer_list, mem_type, backends
+                )
+
+        mgr = _make_manager(
+            monkeypatch, mock_accelerator_backend_cls(), num_agents=4,
+            agent_cls=PickyAgent,
+        )
+        buf = torch.zeros(4096, dtype=torch.float16)
+        mgr.register_tensors({"whole": buf})
+        views = {f"t{i}": buf[i * 1024 : (i + 1) * 1024] for i in range(4)}
+        source = [
+            TensorDescriptor(
+                name=f"t{i}",
+                addr=0x10000 + i * 2048,
+                size=2048,
+                device_id=0,
+                dtype="torch.float16",
+                mem_type=p2p_pb2.TENSOR_MEMORY_TYPE_DRAM,
+            )
+            for i in range(4)
+        ]
+        total, count, _ = mgr.receive_from_source(
+            b"src-md", source, destination_tensors=views
+        )
+        assert (total, count) == (4 * 2048, 4)
+        agents = [mgr._agent] + mgr._recv_agents
+        assert sum(len(a.handles) for a in agents) == 4
 
     def test_shutdown_cleans_helper_state(self, monkeypatch, mock_accelerator_backend_cls):
         mgr = _make_manager(monkeypatch, mock_accelerator_backend_cls(), num_agents=4)

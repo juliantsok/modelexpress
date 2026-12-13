@@ -153,6 +153,35 @@ def _has_memory_range(size: int, addr: int) -> bool:
     return size > 0 and addr != 0
 
 
+def _coalesce_contiguous(
+    remote_descs: list[tuple[int, int, int]],
+    local_descs: list[tuple[int, int, int]],
+) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, int]]]:
+    """Merge descriptors adjacent on BOTH sides into one larger descriptor.
+
+    Per-tensor READs pay a fixed per-op cost on the intra-node direct path;
+    weights allocated back-to-back can be read as one op instead.
+    """
+    order = sorted(range(len(local_descs)), key=lambda i: local_descs[i][0])
+    merged_r: list[tuple[int, int, int]] = []
+    merged_l: list[tuple[int, int, int]] = []
+    for i in order:
+        r, l = remote_descs[i], local_descs[i]
+        if (
+            merged_r
+            and merged_l[-1][0] + merged_l[-1][1] == l[0]
+            and merged_r[-1][0] + merged_r[-1][1] == r[0]
+            and merged_l[-1][2] == l[2]
+            and merged_r[-1][2] == r[2]
+        ):
+            merged_r[-1] = (merged_r[-1][0], merged_r[-1][1] + r[1], r[2])
+            merged_l[-1] = (merged_l[-1][0], merged_l[-1][1] + l[1], l[2])
+        else:
+            merged_r.append(r)
+            merged_l.append(l)
+    return merged_r, merged_l
+
+
 def _outermost_descriptors(
     descriptors: list[TensorDescriptor],
 ) -> list[TensorDescriptor]:
@@ -385,17 +414,26 @@ class NixlTransferManager:
                 f"NIXL agent '{self._agent_name}' created on device "
                 f"{self._device_id} (backend={self._backend})"
             )
-            for i in range(1, max(1, envs.MX_NIXL_NUM_AGENTS)):
+            num_helpers = max(1, envs.MX_NIXL_NUM_AGENTS) - 1
+            if num_helpers:
                 helper_config = (
                     nixl_agent_config(backends=self._backends)
                     if nixl_agent_config
                     else None
                 )
-                helper = NixlAgent(f"{self._agent_name}-r{i}", helper_config)
-                self._recv_agents.append(helper)
-                self._recv_registered.append([])
-                self._recv_remotes.append(set())
-            if self._recv_agents:
+                with ThreadPoolExecutor(max_workers=num_helpers) as pool:
+                    helpers = list(
+                        pool.map(
+                            lambda i: NixlAgent(
+                                f"{self._agent_name}-r{i}", helper_config
+                            ),
+                            range(1, num_helpers + 1),
+                        )
+                    )
+                for helper in helpers:
+                    self._recv_agents.append(helper)
+                    self._recv_registered.append([])
+                    self._recv_remotes.append(set())
                 logger.info(
                     "NIXL: %d receive helper agent(s) for parallel READ "
                     "(MX_NIXL_NUM_AGENTS=%d)",
@@ -492,32 +530,44 @@ class NixlTransferManager:
         self,
         helper: Any,
         regs_out: list[Any],
-        alloc_tuples: list[tuple[int, int, int, str]] | None,
-        tensors: list[torch.Tensor] | None,
-        dram_descriptors: list[TensorDescriptor],
+        helper_index: int,
+        vram_units: list,
+        dram_units: list[TensorDescriptor],
     ) -> None:
-        """Mirror the primary's base registration on one helper agent.
+        """Register this helper's share of the base registration units.
 
-        Appends each handle to regs_out as it is created so shutdown can
-        deregister partial progress if a later registration fails.
+        Unit u (VRAM units first, then DRAM, matching
+        _base_registration_ranges) belongs to helper u % num_helpers, so a
+        receive can route each descriptor to the helper that registered its
+        backing range. Appends each handle to regs_out as it is created so
+        shutdown can deregister partial progress if a later registration
+        fails.
         """
         self._accelerator_backend.set_device(self._device_id)
-        if alloc_tuples:
-            regs_out.append(
-                helper.register_memory(
-                    alloc_tuples,
-                    mem_type=self._accelerator_backend.nixl_mem_type,
-                    backends=self._backends,
+        n = len(self._recv_agents)
+        vram = [u for i, u in enumerate(vram_units) if i % n == helper_index]
+        dram = [
+            u
+            for i, u in enumerate(dram_units)
+            if (len(vram_units) + i) % n == helper_index
+        ]
+        if vram:
+            if isinstance(vram[0], tuple):
+                regs_out.append(
+                    helper.register_memory(
+                        vram,
+                        mem_type=self._accelerator_backend.nixl_mem_type,
+                        backends=self._backends,
+                    )
                 )
-            )
-        if tensors:
-            regs_out.append(
-                helper.register_memory(tensors, backends=self._backends)
-            )
-        if dram_descriptors:
+            else:
+                regs_out.append(
+                    helper.register_memory(vram, backends=self._backends)
+                )
+        if dram:
             regs_out.append(
                 helper.register_memory(
-                    [(d.addr, d.size, d.device_id, "") for d in dram_descriptors],
+                    [(d.addr, d.size, d.device_id, "") for d in dram],
                     mem_type=NIXL_DRAM_MEM_TYPE,
                     backends=self._backends,
                 )
@@ -658,24 +708,25 @@ class NixlTransferManager:
                 (d.addr, d.addr + d.size) for d in dram_outermost
             ]
 
-        # Helpers mirror the base registration concurrently with the primary
-        # so the extra pinning work overlaps instead of adding to the wall.
+        # Helpers register disjoint shares of the base units concurrently
+        # with the primary, so total pinning work stays flat and overlaps.
         self._clear_helper_registrations()
         helper_futures = []
         executor = None
         if self._recv_agents and reg_count:
+            vram_units = alloc_tuples or outermost_tensors or []
             executor = ThreadPoolExecutor(max_workers=len(self._recv_agents))
             helper_futures = [
                 executor.submit(
                     self._register_helper_regions,
                     helper,
                     regs_out,
-                    alloc_tuples,
-                    outermost_tensors,
+                    hi,
+                    vram_units,
                     dram_outermost,
                 )
-                for helper, regs_out in zip(
-                    self._recv_agents, self._recv_registered
+                for hi, (helper, regs_out) in enumerate(
+                    zip(self._recv_agents, self._recv_registered)
                 )
             ]
         if alloc_tuples:
@@ -1143,8 +1194,8 @@ class NixlTransferManager:
     ) -> None:
         """Poll several NIXL handles until all complete or one fails.
 
-        Sleeps only when a full sweep completed nothing, so the polling slop is
-        paid once for the whole set rather than once per handle.
+        Yields briefly every sweep so parallel shard waiters do not starve
+        each other's worker progress through GIL contention.
 
         Records data-plane failures exactly as :meth:`_wait_for_xfer` does, for the
         same reason: a wedged QP yields neither a completion nor an ERR status, so
@@ -1182,8 +1233,10 @@ class NixlTransferManager:
                     transfer_metrics.record_nixl_error("status_error")
                     raise RuntimeError(f"{label} failed with status {status}")
                 still_pending.append(handle)
-            if len(still_pending) == len(pending):
-                time.sleep(0.001)
+            # Always yield: with many handles, completions land every sweep,
+            # and a no-sleep fast path would hog the GIL and starve the other
+            # shards' worker progress.
+            time.sleep(0.0005)
             pending = still_pending
         # Only once the whole set has completed, and only if there was a set. Nothing
         # is proven by waiting on no handles, and clearing per handle would let a
@@ -1198,10 +1251,13 @@ class NixlTransferManager:
         handle: Any,
         timeout_seconds: float | None,
         label: str,
+        agent: Any = None,
     ) -> None:
         """Poll a NIXL transfer handle until completion or failure."""
         if self._agent is None:
             raise RuntimeError("NIXL agent not initialized")
+        if agent is None:
+            agent = self._agent
         wait_start = time.perf_counter()
         while True:
             if (
@@ -1219,7 +1275,7 @@ class NixlTransferManager:
                 )
                 transfer_metrics.record_nixl_error("timeout")
                 raise TimeoutError(f"{label} timed out")
-            status = self._agent.check_xfer_state(handle)
+            status = agent.check_xfer_state(handle)
             if status in ("DONE", "SUCCESS"):
                 # A completed transfer is direct proof the data plane works, so it
                 # clears any earlier failure. Without this the flag would latch for
@@ -1540,51 +1596,142 @@ class NixlTransferManager:
         # round-robin shard of every group: one UCX worker serializes
         # intra-node cuda_ipc copies, independent workers run them in parallel.
         prep_start = time.perf_counter()
+        endpoint = (
+            self._remote_agents.get(remote_agent_name)
+            if remote_agent_name is not None
+            else None
+        )
         use_helpers = (
-            bool(self._recv_agents) and self._recv_synced and bool(source_metadata)
+            bool(self._recv_agents)
+            and self._recv_synced
+            and (bool(source_metadata) or endpoint is not None)
         )
         transfer_agents = [self._agent] + (self._recv_agents if use_helpers else [])
         remote_names = [remote_agent_name]
         if use_helpers:
             for helper, remotes in zip(self._recv_agents, self._recv_remotes):
-                name = helper.add_remote_agent(source_metadata)
+                if source_metadata:
+                    name = helper.add_remote_agent(source_metadata)
+                else:
+                    # P2P loaded the source over the socket, so no blob is
+                    # available; fetch from the same recorded endpoint.
+                    ip, port = endpoint
+                    helper.fetch_remote_metadata(remote_agent_name, ip, port)
+                    fetch_start = time.perf_counter()
+                    while not helper.check_remote_metadata(remote_agent_name):
+                        if (
+                            time.perf_counter() - fetch_start
+                            >= envs.MX_NIXL_METADATA_TIMEOUT
+                        ):
+                            raise TimeoutError(
+                                f"Helper timed out fetching remote metadata "
+                                f"from {remote_agent_name} at {ip}:{port}"
+                            )
+                        time.sleep(0.01)
+                    name = remote_agent_name
                 remotes.add(name)
                 remote_names.append(name)
+
+        def _range_for(addr: int) -> int:
+            pos = bisect.bisect_right(range_starts, addr) - 1
+            if pos >= 0:
+                _, ri = ordered_ranges[pos]
+                if addr < self._base_registration_ranges[ri][1]:
+                    return ri
+            return -1
+
+        ordered_ranges = sorted(
+            (s, i) for i, (s, _) in enumerate(self._base_registration_ranges)
+        )
+        range_starts = [s for s, _ in ordered_ranges]
+
         handles_by_agent: list[list] = [[] for _ in transfer_agents]
-        try:
+
+        def _build_handles(coalesce: bool) -> None:
             for (remote_mem_type, local_mem_type), (
                 remote_descs,
                 local_descs,
             ) in groups.items():
-                for ai, agent in enumerate(transfer_agents):
-                    indices = list(
-                        range(ai, len(remote_descs), len(transfer_agents))
-                    )
-                    if not indices:
-                        continue
+                agent_r: dict[int, list] = {}
+                agent_l: dict[int, list] = {}
+                if use_helpers:
+                    # Bucket by local registration range: a merged READ must
+                    # stay inside one registered region on the local side.
+                    buckets: dict[int, list[int]] = {}
+                    for i, ld in enumerate(local_descs):
+                        buckets.setdefault(_range_for(ld[0]), []).append(i)
+                    for ri, idxs in buckets.items():
+                        ai = 1 + ri % len(self._recv_agents) if ri >= 0 else 0
+                        r_sub = [remote_descs[i] for i in idxs]
+                        l_sub = [local_descs[i] for i in idxs]
+                        if coalesce:
+                            r_sub, l_sub = _coalesce_contiguous(r_sub, l_sub)
+                        agent_r.setdefault(ai, []).extend(r_sub)
+                        agent_l.setdefault(ai, []).extend(l_sub)
+                else:
+                    agent_r[0] = list(remote_descs)
+                    agent_l[0] = list(local_descs)
+                for ai, r_list in agent_r.items():
+                    agent = transfer_agents[ai]
+                    l_list = agent_l[ai]
                     src_prepped = agent.prep_xfer_dlist(
                         agent_name=remote_names[ai],
-                        xfer_list=[remote_descs[i] for i in indices],
+                        xfer_list=r_list,
                         mem_type=self._nixl_mem_type_name(remote_mem_type),
                         backends=self._backends,
                     )
                     dst_prepped = agent.prep_xfer_dlist(
                         agent_name="",
-                        xfer_list=[local_descs[i] for i in indices],
+                        xfer_list=l_list,
                         mem_type=self._nixl_mem_type_name(local_mem_type),
                         backends=self._backends,
                     )
-                    shard_indices = list(range(len(indices)))
-                    handles_by_agent[ai].append(
-                        agent.make_prepped_xfer(
-                            operation="READ",
-                            local_xfer_side=dst_prepped,
-                            local_indices=shard_indices,
-                            remote_xfer_side=src_prepped,
-                            remote_indices=shard_indices,
-                            backends=self._backends,
+                    if use_helpers:
+                        # One descriptor per handle: cuda_ipc takes a single
+                        # iov, so per-descriptor READs keep each copy on the
+                        # intra-node direct path instead of the NIC.
+                        for j in range(len(r_list)):
+                            handles_by_agent[ai].append(
+                                agent.make_prepped_xfer(
+                                    operation="READ",
+                                    local_xfer_side=dst_prepped,
+                                    local_indices=[j],
+                                    remote_xfer_side=src_prepped,
+                                    remote_indices=[j],
+                                    backends=self._backends,
+                                )
+                            )
+                    else:
+                        shard_indices = list(range(len(r_list)))
+                        handles_by_agent[ai].append(
+                            agent.make_prepped_xfer(
+                                operation="READ",
+                                local_xfer_side=dst_prepped,
+                                local_indices=shard_indices,
+                                remote_xfer_side=src_prepped,
+                                remote_indices=shard_indices,
+                                backends=self._backends,
+                            )
                         )
-                    )
+
+        try:
+            try:
+                _build_handles(coalesce=True)
+            except Exception:
+                if not use_helpers:
+                    raise
+                # A merged READ can still cross a registration boundary on
+                # the source side, which only its own agent knows. Prep is
+                # side-effect free, so retry per-tensor before any transfer.
+                logger.warning(
+                    "Prep of coalesced READs failed; retrying per-tensor",
+                    exc_info=True,
+                )
+                for ai, agent in enumerate(transfer_agents):
+                    for handle in handles_by_agent[ai]:
+                        self._release_xfer_handle(handle, agent=agent)
+                    handles_by_agent[ai] = []
+                _build_handles(coalesce=False)
             prep_time = time.perf_counter() - prep_start
             logger.info(
                 f"[TIMING] prep_xfer_dlist: {prep_time:.3f}s "
@@ -1602,9 +1749,13 @@ class NixlTransferManager:
                 self._accelerator_backend.set_device(self._device_id)
                 for handle in handles_by_agent[ai]:
                     agent.transfer(handle)
-                self._wait_for_xfers(
-                    handles_by_agent[ai], timeout_seconds, "Transfer", agent=agent
-                )
+                # One worker completes its posted ops in order; waiting on
+                # the oldest handle only keeps each poll to a single status
+                # check instead of sweeping every outstanding handle.
+                for handle in handles_by_agent[ai]:
+                    self._wait_for_xfer(
+                        handle, timeout_seconds, "Transfer", agent=agent
+                    )
 
             if len(transfer_agents) > 1:
                 with ThreadPoolExecutor(max_workers=len(transfer_agents)) as pool:
