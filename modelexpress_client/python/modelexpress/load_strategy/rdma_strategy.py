@@ -20,7 +20,7 @@ from ..metadata.payload import (
 )
 from ..metadata.source_id import compute_mx_source_id
 from ..metrics import metrics as selection_metrics
-from ..nixl_transfer import is_nixl_available
+from ..nixl_transfer import is_nixl_available, is_ppu_device
 from ..source_selection import (
     configured_policy_label,
     get_configured_selector,
@@ -855,12 +855,33 @@ class RdmaStrategy(LoadStrategy):
                     with selection_metrics.time_source_attempt_phase(
                         policy, "handshake"
                     ) as handshake:
-                        ctx.nixl_manager.fetch_remote_and_wait(
-                            remote_agent_name=agent_name,
-                            ip=host,
-                            port=int(port_str),
-                            timeout_seconds=envs.MX_NIXL_METADATA_TIMEOUT,
-                        )
+                        if is_ppu_device():
+                            remote_agent_name = ctx.nixl_manager.load_remote_from_peer(
+                                ip=host,
+                                port=int(port_str),
+                                timeout_seconds=envs.MX_NIXL_METADATA_TIMEOUT,
+                            )
+                            # The fetch path validates identity implicitly by
+                            # waiting for the expected agent name; the blob path
+                            # must check it explicitly, or a restarted endpoint
+                            # serving a different agent would feed us its weights.
+                            loaded_name = (
+                                remote_agent_name.decode()
+                                if isinstance(remote_agent_name, bytes)
+                                else remote_agent_name
+                            )
+                            if loaded_name != agent_name:
+                                raise _ManifestIdentityMismatchError(
+                                    f"Peer agent mismatch: expected {agent_name!r}, "
+                                    f"got {loaded_name!r}"
+                                )
+                        else:
+                            ctx.nixl_manager.fetch_remote_and_wait(
+                                remote_agent_name=agent_name,
+                                ip=host,
+                                port=int(port_str),
+                                timeout_seconds=envs.MX_NIXL_METADATA_TIMEOUT,
+                            )
                 except BaseException:
                     ctx.nixl_manager.remove_remote_agent(remote_agent_name)
                     remote_agent_name = None

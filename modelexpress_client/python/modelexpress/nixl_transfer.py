@@ -20,6 +20,7 @@ import ipaddress
 import logging
 import os
 import socket
+import struct
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -93,9 +94,78 @@ def _resolve_metadata_host(host: str, port: int) -> str:
     raise RuntimeError(f"No IPv4 or IPv6 address found for NIXL metadata host {host!r}")
 
 
+def _recv_exactly(sock: socket.socket, n: int, deadline: float) -> bytes:
+    chunks = []
+    remaining = n
+    while remaining:
+        timeout = deadline - time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError("Timed out fetching NIXL metadata")
+        sock.settimeout(timeout)
+        chunk = sock.recv(min(remaining, 1 << 20))
+        if not chunk:
+            raise ConnectionError("NIXL metadata connection closed early")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+#: Matches the native NIXL P2P backend's message cap.
+_MAX_METADATA_MSG_SIZE = 1 << 30
+
+
+def _fetch_metadata_blob(ip: str, port: int, timeout_seconds: float) -> bytes:
+    """Fetch a peer's raw NIXL metadata over its P2P listen socket.
+
+    Speaks the NIXL listen-thread framing: u64 length prefix + body. The
+    blob must then be loaded on the calling thread (add_remote_agent);
+    NIXL's own fetch path loads it on an internal thread without a current
+    device context, which drops the intra-node direct path on PPU.
+
+    The timeout bounds the whole exchange, not each recv: a peer that
+    drips bytes must not extend the handshake past the deadline.
+    """
+    request = b"NIXLCOMM:SEND"
+    deadline = time.monotonic() + timeout_seconds
+    with socket.create_connection((ip, port), timeout=timeout_seconds) as sock:
+        sock.settimeout(max(deadline - time.monotonic(), 0.001))
+        sock.sendall(struct.pack("<Q", len(request)) + request)
+        (size,) = struct.unpack("<Q", _recv_exactly(sock, 8, deadline))
+        if size > _MAX_METADATA_MSG_SIZE:
+            raise RuntimeError(
+                f"NIXL metadata message too large from {ip}:{port}: {size} bytes"
+            )
+        body = _recv_exactly(sock, size, deadline)
+    prefix = b"NIXLCOMM:LOAD"
+    if not body.startswith(prefix):
+        raise RuntimeError(f"Unexpected NIXL metadata response from {ip}:{port}")
+    return body[len(prefix):]
+
+
 def is_nixl_available() -> bool:
     """Check if NIXL is available."""
     return NIXL_AVAILABLE
+
+
+_PPU_DEVICE: bool | None = None
+
+
+def is_ppu_device() -> bool:
+    """True on Zhenwu PPU accelerators, identified by the reported device name.
+
+    PPU-specific load paths are gated on this so other platforms keep their
+    existing behavior. Falls back to False when no accelerator is visible.
+    """
+    global _PPU_DEVICE
+    if _PPU_DEVICE is None:
+        name = ""
+        try:
+            if torch.cuda.is_available():
+                name = torch.cuda.get_device_name(0)
+        except Exception:
+            pass
+        _PPU_DEVICE = name.startswith("ZW-")
+    return _PPU_DEVICE
 
 
 def _resolve_nixl_backend() -> str:
@@ -1157,6 +1227,26 @@ class NixlTransferManager:
                 self._remote_agents[remote_agent_name] = (metadata_ip, port)
                 return
             time.sleep(0.01)
+
+    def load_remote_from_peer(
+        self,
+        ip: str,
+        port: int,
+        timeout_seconds: float = 120.0,
+    ) -> str:
+        """Load a peer's metadata blob fetched over its P2P listen socket.
+
+        Unlike :meth:`fetch_remote_and_wait`, the blob is loaded on the
+        calling thread, which keeps the intra-node direct path usable on
+        PPU. Returns the loaded remote agent name.
+        """
+        if self._agent is None:
+            raise RuntimeError("NIXL agent not initialized")
+        metadata_ip = _resolve_metadata_host(ip, port)
+        blob = _fetch_metadata_blob(metadata_ip, port, timeout_seconds)
+        name = self.add_remote_agent(blob)
+        self._remote_agents[name] = (metadata_ip, port)
+        return name
 
     def add_remote_agent(self, source_metadata: bytes) -> str:
         """Load a remote NIXL agent from a metadata blob."""

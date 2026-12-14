@@ -22,11 +22,22 @@ import pytest
 
 from modelexpress import p2p_pb2
 from modelexpress.load_strategy.base import SourceTransferError
-from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
+from modelexpress.load_strategy.rdma_strategy import (
+    RdmaStrategy,
+    _ManifestIdentityMismatchError,
+)
 from modelexpress.types import ManifestMismatchError
 
 P2P_AGENT = "mx-auto-worker0-0d6a01a9"
 BLOB_AGENT = "agent-from-blob"
+
+
+@pytest.fixture(autouse=True)
+def _ppu_device(monkeypatch):
+    """These tests exercise the PPU-gated blob handshake path."""
+    monkeypatch.setattr(
+        "modelexpress.load_strategy.rdma_strategy.is_ppu_device", lambda: True
+    )
 
 
 def _descriptor(name="w0", mem_type=p2p_pb2.TENSOR_MEMORY_TYPE_VRAM):
@@ -39,6 +50,7 @@ def _manager():
     mgr = MagicMock()
     mgr.receive_from_source.return_value = (128, 1, 0.01)
     mgr.add_remote_agent.return_value = BLOB_AGENT
+    mgr.load_remote_from_peer.return_value = P2P_AGENT
     mgr.remove_remote_agent.return_value = True
     return mgr
 
@@ -136,13 +148,53 @@ def test_p2p_metadata_timeout(monkeypatch, value, expected):
 
     _receive(mgr)
 
-    mgr.fetch_remote_and_wait.assert_called_once_with(
-        remote_agent_name=P2P_AGENT,
+    mgr.load_remote_from_peer.assert_called_once_with(
         ip="10.0.18.37",
         port=5555,
         timeout_seconds=expected,
     )
     assert mgr.receive_from_source.call_args.kwargs["timeout_seconds"] == 37.0
+
+
+def test_non_ppu_keeps_the_fetch_handshake(monkeypatch):
+    monkeypatch.setattr(
+        "modelexpress.load_strategy.rdma_strategy.is_ppu_device", lambda: False
+    )
+    mgr = _manager()
+
+    _receive(mgr)
+
+    mgr.fetch_remote_and_wait.assert_called_once_with(
+        remote_agent_name=P2P_AGENT,
+        ip="10.0.18.37",
+        port=5555,
+        timeout_seconds=120.0,
+    )
+    mgr.load_remote_from_peer.assert_not_called()
+    assert mgr.remove_remote_agent.call_args.args[0] == P2P_AGENT
+
+
+def test_blob_peer_identity_mismatch_is_rejected():
+    """A restarted endpoint serving another agent must not feed us its weights."""
+    mgr = _manager()
+    mgr.load_remote_from_peer.return_value = "someone-else"
+
+    with pytest.raises(_ManifestIdentityMismatchError):
+        _receive(mgr)
+
+    mgr.remove_remote_agent.assert_called_once_with("someone-else")
+    mgr.receive_from_source.assert_not_called()
+
+
+def test_blob_peer_bytes_name_is_normalized():
+    """NIXL returns the loaded agent name as bytes; the manifest name is str."""
+    mgr = _manager()
+    mgr.load_remote_from_peer.return_value = P2P_AGENT.encode()
+
+    _receive(mgr)
+
+    mgr.receive_from_source.assert_called_once()
+    assert mgr.remove_remote_agent.call_args.args[0] == P2P_AGENT.encode()
 
 
 class TestReleaseOnTheLoadPath:
@@ -176,7 +228,7 @@ class TestReleaseOnTheLoadPath:
         """Releasing a different name would leave the real QP half-open."""
         mgr = _manager()
         _receive(mgr, p2p=True)
-        fetched = mgr.fetch_remote_and_wait.call_args.kwargs["remote_agent_name"]
+        fetched = mgr.load_remote_from_peer.return_value
         assert mgr.remove_remote_agent.call_args.args[0] == fetched
 
     def test_the_peer_outlives_the_transfer_and_the_device_sync(self):
@@ -245,11 +297,11 @@ class TestReleaseOnFailure:
         mgr.remove_remote_agent.assert_called_once_with(P2P_AGENT)
 
     def test_a_half_finished_p2p_fetch_is_released(self):
-        """fetch_remote_and_wait dials the source and only then waits, so a
+        """load_remote_from_peer dials the source and only then loads, so a
         timeout can leave metadata that arrives afterwards. Claiming the name
         before the dial is what gives that late arrival something to release it."""
         mgr = _manager()
-        mgr.fetch_remote_and_wait.side_effect = TimeoutError(
+        mgr.load_remote_from_peer.side_effect = TimeoutError(
             "Timed out waiting for remote metadata"
         )
 
@@ -336,7 +388,7 @@ def test_prepare_failure_releases_lease_without_handshake():
     with pytest.raises(RuntimeError, match="bad layout"):
         _receive(manager, ctx=ctx)
     assert released == [True]
-    manager.fetch_remote_and_wait.assert_not_called()
+    manager.load_remote_from_peer.assert_not_called()
     manager.receive_from_source.assert_not_called()
 
 

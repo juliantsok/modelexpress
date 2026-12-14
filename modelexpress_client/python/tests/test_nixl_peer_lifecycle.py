@@ -18,12 +18,14 @@ without disconnecting leaves it holding a QP nothing can clean up.
 Run: pytest tests/test_nixl_peer_lifecycle.py
 """
 
+import struct
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
+from modelexpress import nixl_transfer
 from modelexpress.nixl_transfer import NixlTransferManager
 
 
@@ -33,6 +35,7 @@ class FakeAgent:
     def __init__(self, fail_remove: bool = False):
         self.removed: list[str] = []
         self.deregistered: list[object] = []
+        self.added: list[bytes] = []
         self.fail_remove = fail_remove
         self._fetched: set[str] = set()
 
@@ -43,6 +46,7 @@ class FakeAgent:
         return name in self._fetched
 
     def add_remote_agent(self, metadata: bytes) -> str:
+        self.added.append(metadata)
         return "src-from-blob"
 
     def remove_remote_agent(self, name: str):
@@ -104,6 +108,104 @@ class TestTracksLoadedPeers:
         with pytest.raises(TimeoutError):
             mgr.fetch_remote_and_wait("src-a", "10.0.18.37", 5555, timeout_seconds=0.05)
         assert mgr._remote_agents == {}
+
+    def test_a_blob_fetched_source_is_tracked_with_its_endpoint(self, monkeypatch):
+        """The blob path loads on the calling thread and keeps the endpoint."""
+        agent = FakeAgent()
+        mgr = _manager(agent=agent)
+        monkeypatch.setattr(
+            nixl_transfer, "_fetch_metadata_blob", lambda ip, port, t: b"peer-md"
+        )
+        name = mgr.load_remote_from_peer("10.0.18.37", 5555)
+        assert name == "src-from-blob"
+        assert mgr._remote_agents == {name: ("10.0.18.37", 5555)}
+        assert agent.added == [b"peer-md"]
+
+    def test_load_remote_from_peer_requires_an_initialized_agent(self):
+        mgr = NixlTransferManager(agent_name="tgt", device_id=0)
+        with pytest.raises(RuntimeError):
+            mgr.load_remote_from_peer("10.0.18.37", 5555)
+
+
+class _FakeSocket:
+    def __init__(self, response: bytes, recv_delay: float = 0.0):
+        self._response = response
+        self._pos = 0
+        self._recv_delay = recv_delay
+        self.sent = b""
+        self.timeouts: list[float] = []
+
+    def sendall(self, data):
+        self.sent += data
+
+    def settimeout(self, timeout):
+        self.timeouts.append(timeout)
+
+    def recv(self, n):
+        if self._recv_delay:
+            if self.timeouts and self._recv_delay > self.timeouts[-1]:
+                raise TimeoutError("timed out")
+            time.sleep(self._recv_delay)
+        chunk = self._response[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class TestFetchMetadataBlob:
+    def test_speaks_the_listen_thread_framing(self, monkeypatch):
+        body = b"NIXLCOMM:LOAD" + b"peer-md"
+        fake = _FakeSocket(struct.pack("<Q", len(body)) + body)
+        monkeypatch.setattr(
+            nixl_transfer.socket, "create_connection", lambda addr, timeout: fake
+        )
+        blob = nixl_transfer._fetch_metadata_blob("127.0.0.1", 5555, 5.0)
+        assert blob == b"peer-md"
+        request = b"NIXLCOMM:SEND"
+        assert fake.sent == struct.pack("<Q", len(request)) + request
+
+    def test_early_close_raises(self, monkeypatch):
+        fake = _FakeSocket(b"")
+        monkeypatch.setattr(
+            nixl_transfer.socket, "create_connection", lambda addr, timeout: fake
+        )
+        with pytest.raises(ConnectionError):
+            nixl_transfer._fetch_metadata_blob("127.0.0.1", 5555, 5.0)
+
+    def test_unexpected_response_raises(self, monkeypatch):
+        body = b"NOT-LOAD" + b"peer-md"
+        fake = _FakeSocket(struct.pack("<Q", len(body)) + body)
+        monkeypatch.setattr(
+            nixl_transfer.socket, "create_connection", lambda addr, timeout: fake
+        )
+        with pytest.raises(RuntimeError):
+            nixl_transfer._fetch_metadata_blob("127.0.0.1", 5555, 5.0)
+
+    def test_slow_drip_cannot_extend_the_deadline(self, monkeypatch):
+        body = b"NIXLCOMM:LOAD" + b"peer-md"
+        fake = _FakeSocket(
+            struct.pack("<Q", len(body)) + body, recv_delay=0.08
+        )
+        monkeypatch.setattr(
+            nixl_transfer.socket, "create_connection", lambda addr, timeout: fake
+        )
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            nixl_transfer._fetch_metadata_blob("127.0.0.1", 5555, 0.12)
+        assert time.monotonic() - start < 1.0
+
+    def test_oversized_message_is_rejected(self, monkeypatch):
+        fake = _FakeSocket(struct.pack("<Q", (1 << 30) + 1))
+        monkeypatch.setattr(
+            nixl_transfer.socket, "create_connection", lambda addr, timeout: fake
+        )
+        with pytest.raises(RuntimeError, match="too large"):
+            nixl_transfer._fetch_metadata_blob("127.0.0.1", 5555, 5.0)
 
 
 class TestDisconnect:
