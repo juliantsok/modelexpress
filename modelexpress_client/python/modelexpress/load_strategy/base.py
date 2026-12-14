@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import traceback
 import uuid
 from abc import ABC, abstractmethod
@@ -16,7 +17,7 @@ import torch.nn as nn
 
 from .. import envs
 from ..adapter import EngineAdapter, StrategyFailed
-from ..nixl_transfer import is_nixl_available
+from ..nixl_transfer import is_nixl_available, is_ppu_device
 from ..tensor_utils import log_tensor_summary, undiscovered_parameters
 from ..metadata.publish import (
     extend_published_tensors,
@@ -313,6 +314,9 @@ def register_tensors(
         )
         return
 
+    _init_thread = None
+    _init_box: dict = {}
+    _listen_port = None
     try:
         if reuse_discovered and ctx.tensors:
             logger.info(
@@ -342,6 +346,29 @@ def register_tensors(
                     f"does not collect from (first: {skipped[0]})"
                 )
 
+            if (
+                ctx.nixl_manager is None
+                and ctx.shared_nixl_manager is None
+                and is_ppu_device()
+            ):
+                base_port = envs.MX_METADATA_PORT
+                _listen_port = base_port + ctx.port_offset + ctx.device_id
+
+                def _bg_init() -> None:
+                    try:
+                        _init_box["mgr"] = _init_nixl_manager(
+                            ctx.global_rank,
+                            ctx.device_id,
+                            "auto",
+                            _listen_port,
+                            ctx.accelerator_backend,
+                        )
+                    except Exception as e:
+                        _init_box["err"] = e
+
+                thread = threading.Thread(target=_bg_init, daemon=True)
+                thread.start()
+                _init_thread = thread
             ctx.tensors = ctx.adapter.discover_tensors(result)
             if ctx.shares_main_publication:
                 ctx.tensors = {
@@ -349,6 +376,22 @@ def register_tensors(
                     for name, tensor in ctx.tensors.items()
                 }
             log_tensor_summary(ctx.tensors, ctx.global_rank, "Registering tensors")
+
+        if _init_thread is not None:
+            _init_thread.join()
+            if "err" in _init_box:
+                offset_term = f" + port_offset ({ctx.port_offset})" if ctx.port_offset else ""
+                raise RuntimeError(
+                    f"NIXL agent with listen port {_listen_port} = "
+                    f"MX_METADATA_PORT ({envs.MX_METADATA_PORT}){offset_term} + device_id "
+                    f"({ctx.device_id}) failed to start; if the port is "
+                    f"taken by another service, change MX_METADATA_PORT: {_init_box['err']}"
+                ) from _init_box["err"]
+            ctx.nixl_manager = _init_box["mgr"]
+            # initialize() bound the device on the background thread; device
+            # context is thread-local, so rebind on the calling thread before
+            # registration and the metadata handshake run here.
+            ctx.accelerator_backend.set_device(ctx.device_id)
 
         if ctx.nixl_manager is None:
             if ctx.shared_nixl_manager is not None:
@@ -401,7 +444,21 @@ def register_tensors(
                 logger.debug(f"[Worker {ctx.global_rank}] Registering tensors with NIXL...")
                 ctx.nixl_manager.register_tensors(ctx.tensors)
             logger.debug(f"[Worker {ctx.global_rank}] Tensors registered with NIXL")
-    except Exception as e:
+    # BaseException so cancellation still releases the background agent's
+    # listener port; non-Exception signals are re-raised after cleanup.
+    except BaseException as e:
+        if _init_thread is not None:
+            _init_thread.join()
+            _bg_mgr = _init_box.get("mgr")
+            if _bg_mgr is not None and _bg_mgr is not ctx.nixl_manager:
+                try:
+                    _bg_mgr.shutdown()
+                except Exception:
+                    logger.warning(
+                        "Failed to shut down background-initialized NIXL manager; "
+                        "the metadata listener port may stay bound",
+                        exc_info=True,
+                    )
         if ctx.shares_main_publication:
             # Never publish draft descriptors that are not registered; the
             # shared agent itself stays with the main load.
@@ -435,6 +492,8 @@ def register_tensors(
             f"[Worker {ctx.global_rank}] NIXL registration failed, "
             f"worker will continue without P2P serving: {e}"
         )
+        if not isinstance(e, Exception):
+            raise
 
 
 def publish_metadata(ctx: LoadContext) -> None:

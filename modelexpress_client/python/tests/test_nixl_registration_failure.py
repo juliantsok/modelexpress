@@ -21,6 +21,8 @@ That single leak produced both halves of the failure:
 Run: pytest tests/test_nixl_registration_failure.py
 """
 
+import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -175,3 +177,151 @@ def test_listener_failure_names_the_port_setting(patched, monkeypatch):
     assert "5557 = MX_METADATA_PORT (5555) + device_id (2)" in message
     assert "Address already in use" in message
     assert ctx.nixl_manager is None
+
+
+class _SuccessManager:
+    def __init__(self):
+        self.tensor_descriptors: list[object] = []
+        self.shutdown_calls = 0
+
+    def register_tensors(self, tensors):
+        pass
+
+    def shutdown(self):
+        self.shutdown_calls += 1
+
+
+def _discovery_ctx():
+    ctx = _ctx()
+    ctx.tensors = {}
+    ctx.accelerator_backend = SimpleNamespace(name="cuda", set_device=MagicMock())
+    ctx.adapter.discover_tensors.return_value = {"w": torch.zeros(4)}
+    return ctx
+
+
+def test_ppu_overlaps_agent_init_with_discovery(patched, monkeypatch):
+    monkeypatch.setattr(base, "is_ppu_device", lambda: True)
+    monkeypatch.setattr(base, "undiscovered_parameters", lambda *a, **k: [])
+    manager = _SuccessManager()
+    ctx = _discovery_ctx()
+    started = threading.Event()
+
+    def _init(*args, **kwargs):
+        started.set()
+        return manager
+
+    def _discover(result):
+        assert started.wait(5), "agent init must run during discovery on PPU"
+        return {"w": torch.zeros(4)}
+
+    ctx.adapter.discover_tensors.side_effect = _discover
+    with patch.object(base, "_init_nixl_manager", side_effect=_init):
+        base.register_tensors(MagicMock(), ctx)
+
+    assert ctx.nixl_manager is manager
+
+
+def test_non_ppu_keeps_serial_agent_init(patched, monkeypatch):
+    monkeypatch.setattr(base, "is_ppu_device", lambda: False)
+    monkeypatch.setattr(base, "undiscovered_parameters", lambda *a, **k: [])
+    order = []
+    manager = _SuccessManager()
+    ctx = _discovery_ctx()
+    ctx.adapter.discover_tensors.side_effect = lambda result: (
+        order.append("discover"),
+        {"w": torch.zeros(4)},
+    )[1]
+
+    def _init(*args, **kwargs):
+        order.append("init")
+        return manager
+
+    with patch.object(base, "_init_nixl_manager", side_effect=_init):
+        base.register_tensors(MagicMock(), ctx)
+
+    assert order == ["discover", "init"]
+    assert ctx.nixl_manager is manager
+
+
+def test_ppu_discovery_failure_shuts_down_background_agent(patched, monkeypatch):
+    monkeypatch.setattr(base, "is_ppu_device", lambda: True)
+    monkeypatch.setattr(base, "undiscovered_parameters", lambda *a, **k: [])
+    manager = _SuccessManager()
+    ctx = _discovery_ctx()
+    ctx.adapter.discover_tensors.side_effect = RuntimeError("walk failed")
+
+    with patch.object(base, "_init_nixl_manager", return_value=manager):
+        base.register_tensors(MagicMock(), ctx)
+
+    assert manager.shutdown_calls == 1, "background agent must not leak the port"
+    assert ctx.nixl_manager is None
+
+
+@pytest.mark.parametrize("signal", [asyncio.CancelledError, KeyboardInterrupt])
+def test_ppu_cancellation_releases_background_agent_and_propagates(
+    patched, monkeypatch, signal
+):
+    """Cancellation bypasses ``except Exception``; the listener port must still
+    be released, and the signal must not be swallowed by the degrade path."""
+    monkeypatch.setattr(base, "is_ppu_device", lambda: True)
+    monkeypatch.setattr(base, "undiscovered_parameters", lambda *a, **k: [])
+    manager = _SuccessManager()
+    ctx = _discovery_ctx()
+    started = threading.Event()
+
+    def _init(*args, **kwargs):
+        started.set()
+        return manager
+
+    def _discover(result):
+        assert started.wait(5), "agent init must be in flight before cancellation"
+        raise signal()
+
+    ctx.adapter.discover_tensors.side_effect = _discover
+    with patch.object(base, "_init_nixl_manager", side_effect=_init):
+        with pytest.raises(signal):
+            base.register_tensors(MagicMock(), ctx)
+
+    assert manager.shutdown_calls == 1, "cancellation must not leak the port"
+    assert ctx.nixl_manager is None
+
+
+def test_ppu_thread_start_failure_degrades_gracefully(patched, monkeypatch):
+    monkeypatch.setattr(base, "is_ppu_device", lambda: True)
+    monkeypatch.setattr(base, "undiscovered_parameters", lambda *a, **k: [])
+    ctx = _discovery_ctx()
+
+    class _NoStart:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+        def join(self):
+            raise AssertionError("must not join an unstarted thread")
+
+    monkeypatch.setattr(base.threading, "Thread", _NoStart)
+    with patch.object(base, "_init_nixl_manager") as init:
+        base.register_tensors(MagicMock(), ctx)
+
+    assert ctx.nixl_manager is None
+    init.assert_not_called()
+
+
+def test_ppu_rebinds_device_on_the_calling_thread(patched, monkeypatch):
+    monkeypatch.setattr(base, "is_ppu_device", lambda: True)
+    monkeypatch.setattr(base, "undiscovered_parameters", lambda *a, **k: [])
+    ctx = _discovery_ctx()
+    ctx.device_id = 2
+    calls = []
+    ctx.accelerator_backend.set_device.side_effect = lambda d: calls.append(
+        (d, threading.get_ident())
+    )
+    manager = _SuccessManager()
+
+    with patch.object(base, "_init_nixl_manager", return_value=manager):
+        base.register_tensors(MagicMock(), ctx)
+
+    assert calls[-1] == (2, threading.get_ident())
+    assert ctx.nixl_manager is manager
