@@ -42,3 +42,32 @@ def test_detection_is_cached(monkeypatch):
     _device(monkeypatch, "NVIDIA B200")
     assert nixl_transfer.is_ppu_device() is True
 
+
+class TestExclusionTypeCache:
+    @pytest.fixture(autouse=True)
+    def _adapter(self, monkeypatch):
+        from modelexpress.engines.vllm import adapter
+
+        self.adapter = adapter
+        monkeypatch.setattr(adapter, "_TYPE_CACHE_ENABLED", None)
+        adapter._EXCLUDE_TYPE_CACHE.clear()
+
+    def test_cache_enabled_on_ppu(self, monkeypatch):
+        monkeypatch.setattr(self.adapter, "is_ppu_device", lambda: True)
+
+        class Dummy:
+            pass
+
+        obj = Dummy()
+        assert self.adapter.VllmAdapter._exclude_hidden_tensor_object(obj) is False
+        assert Dummy in self.adapter._EXCLUDE_TYPE_CACHE
+
+    def test_cache_disabled_elsewhere(self, monkeypatch):
+        monkeypatch.setattr(self.adapter, "is_ppu_device", lambda: False)
+
+        class Dummy:
+            pass
+
+        obj = Dummy()
+        assert self.adapter.VllmAdapter._exclude_hidden_tensor_object(obj) is False
+        assert Dummy not in self.adapter._EXCLUDE_TYPE_CACHE

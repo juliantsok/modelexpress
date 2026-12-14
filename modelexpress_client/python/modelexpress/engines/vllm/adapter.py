@@ -22,6 +22,7 @@ import torch
 
 from ... import envs
 from ...adapter import EngineAdapter
+from ...nixl_transfer import is_ppu_device
 from ...accelerators import accelerator_backend_for
 from ...load_strategy.context import LoadContext, LoadResult
 from ...metadata.artifact_lifecycle import _is_loopback
@@ -482,6 +483,14 @@ _DISTRIBUTED_MODULE_PREFIXES = (
     "torch.distributed._symmetric_memory.",
 )
 
+_EXCLUDED_HIDDEN_CLASSES = frozenset({
+    ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail", "KimiK3LatentMoETailOp"),
+    ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace"),
+})
+
+_EXCLUDE_TYPE_CACHE: dict[type, bool] = {}
+_TYPE_CACHE_ENABLED: bool | None = None
+
 
 class VllmAdapter(EngineAdapter):
     """Adapter that maps strategy hooks onto vLLM's native loader APIs."""
@@ -548,22 +557,31 @@ class VllmAdapter(EngineAdapter):
         torch.distributed.distributed_c10d, torch._C._distributed_c10d, or
         torch.distributed._symmetric_memory, with an MRO walk so subclasses
         defined outside those modules match too.
+
+        The verdict depends only on the object's type, so on PPU it is cached
+        per type; the adopt scan calls this once per visited object. Other
+        platforms keep the uncached walk.
         """
-        mro = type(obj).__mro__
-        if any(
-            (cls.__module__, cls.__name__) in {
-                ("vllm.models.kimi_k3.nvidia.ops.latent_moe_tail",
-                 "KimiK3LatentMoETailOp"),
-                ("vllm.v1.attention.ops.cp_common", "DirectCPWorkspace"),
-            }
-            for cls in mro
-        ):
-            return True
-        return any(
+        global _TYPE_CACHE_ENABLED
+        if _TYPE_CACHE_ENABLED is None:
+            _TYPE_CACHE_ENABLED = is_ppu_device()
+        cls = type(obj)
+        if _TYPE_CACHE_ENABLED:
+            cached = _EXCLUDE_TYPE_CACHE.get(cls)
+            if cached is not None:
+                return cached
+        mro = cls.__mro__
+        result = any(
+            (base.__module__, base.__name__) in _EXCLUDED_HIDDEN_CLASSES
+            for base in mro
+        ) or any(
             isinstance(module := getattr(base, "__module__", None), str)
             and (module + ".").startswith(_DISTRIBUTED_MODULE_PREFIXES)
             for base in mro
         )
+        if _TYPE_CACHE_ENABLED:
+            _EXCLUDE_TYPE_CACHE[cls] = result
+        return result
 
     def discovers_host_parameters(self) -> bool:
         return True
